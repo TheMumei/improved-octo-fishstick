@@ -11,10 +11,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -27,7 +27,7 @@ jobs:
           "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "platforms;android-33" "build-tools;33.0.1"
 
       - name: Cache Gradle packages
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.gradle/caches
@@ -71,20 +71,63 @@ jobs:
           cd build_src
           ./gradlew testDebugUnitTest --no-daemon --stacktrace
 
-      - name: Build Debug APK
+      - name: Build APK (Signed Release if configured, else Debug)
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          FEMHEALTH_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          FEMHEALTH_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          FEMHEALTH_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           cd build_src
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          mkdir -p /tmp/apk-out
+          if [ -n "${KEYSTORE_B64:-}" ] && [ -n "${FEMHEALTH_KEYSTORE_PASSWORD:-}" ] && [ -n "${FEMHEALTH_KEY_ALIAS:-}" ] && [ -n "${FEMHEALTH_KEY_PASSWORD:-}" ]; then
+            echo "Release signing secrets detected -> building signed Release APK"
+            printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > /tmp/femhealth-raw.p12
+            if keytool -list -keystore /tmp/femhealth-raw.p12 -storetype PKCS12 -storepass "$FEMHEALTH_KEYSTORE_PASSWORD" -alias "$FEMHEALTH_KEY_ALIAS" >/dev/null 2>&1; then
+              cp /tmp/femhealth-raw.p12 /tmp/femhealth-release.jks
+            else
+              SRC_ALIAS=$(keytool -list -keystore /tmp/femhealth-raw.p12 -storetype PKCS12 -storepass "$FEMHEALTH_KEYSTORE_PASSWORD" | awk -F',' '/PrivateKeyEntry/{gsub(/^[ \t]+|[ \t]+$/, "", $1); print $1; exit}')
+              if [ -z "${SRC_ALIAS:-}" ]; then
+                echo "Error: Could not find PrivateKeyEntry in decoded PKCS12 keystore" >&2
+                exit 1
+              fi
+              echo "Normalizing PKCS12 alias '$SRC_ALIAS' -> '$FEMHEALTH_KEY_ALIAS'"
+              keytool -importkeystore \
+                -srckeystore /tmp/femhealth-raw.p12 \
+                -srcstoretype PKCS12 \
+                -srcstorepass "$FEMHEALTH_KEYSTORE_PASSWORD" \
+                -srckeypass "$FEMHEALTH_KEYSTORE_PASSWORD" \
+                -srcalias "$SRC_ALIAS" \
+                -destkeystore /tmp/femhealth-release.jks \
+                -deststoretype PKCS12 \
+                -deststorepass "$FEMHEALTH_KEYSTORE_PASSWORD" \
+                -destalias "$FEMHEALTH_KEY_ALIAS" \
+                -destkeypass "$FEMHEALTH_KEY_PASSWORD" \
+                -noprompt
+            fi
+            export FEMHEALTH_KEYSTORE_PATH=/tmp/femhealth-release.jks
+            ./gradlew assembleRelease --no-daemon --stacktrace
+            cp app/build/outputs/apk/release/app-release.apk /tmp/apk-out/BOINC-FemHealth-release.apk
+          else
+            echo "Release signing secrets not set -> building Debug APK"
+            ./gradlew assembleDebug --no-daemon --stacktrace
+            cp app/build/outputs/apk/debug/app-debug.apk /tmp/apk-out/BOINC-FemHealth-debug.apk
+          fi
+
+      - name: Cleanup keystore
+        if: always()
+        run: rm -f /tmp/femhealth-raw.p12 /tmp/femhealth-release.jks
 
       - name: Upload Test Results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: unit-test-results
           path: build_src/app/build/test-results/testDebugUnitTest/
 
       - name: Upload BOINC FemHealth APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: BOINC-FemHealth-8.2.15-APK
-          path: build_src/app/build/outputs/apk/debug/app-debug.apk
+          path: /tmp/apk-out/*.apk
