@@ -1,4 +1,4 @@
-name: Build BOINC FemHealth APK
+name: Build BOINC Matriarch APK
 
 on:
   push:
@@ -8,6 +8,8 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -108,16 +110,88 @@ jobs:
             fi
             export FEMHEALTH_KEYSTORE_PATH=/tmp/femhealth-release.jks
             ./gradlew assembleRelease --no-daemon --stacktrace
-            cp app/build/outputs/apk/release/app-release.apk /tmp/apk-out/BOINC-FemHealth-release.apk
+            cp app/build/outputs/apk/release/app-release.apk /tmp/apk-out/BOINC-Matriarch-release.apk
           else
             echo "Release signing secrets not set -> building Debug APK"
             ./gradlew assembleDebug --no-daemon --stacktrace
-            cp app/build/outputs/apk/debug/app-debug.apk /tmp/apk-out/BOINC-FemHealth-debug.apk
+            cp app/build/outputs/apk/debug/app-debug.apk /tmp/apk-out/BOINC-Matriarch-debug.apk
           fi
 
       - name: Cleanup keystore
         if: always()
         run: rm -f /tmp/femhealth-raw.p12 /tmp/femhealth-release.jks
+
+      - name: Publish GitHub Release (Signed Release APK only)
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APK_PATH="/tmp/apk-out/BOINC-Matriarch-release.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "No signed Release APK built (Debug build) -> skipping GitHub Release publish"
+            exit 0
+          fi
+          AAPT2="$ANDROID_HOME/build-tools/33.0.1/aapt2"
+          "$AAPT2" dump badging "$APK_PATH" > /tmp/apk-badging.txt
+          python3 - "$APK_PATH" /tmp/apk-badging.txt "${GITHUB_SHA:-unknown}" /tmp/apk-out/update-metadata.json /tmp/release-env.sh <<'PY'
+          import datetime, hashlib, json, os, re, shlex, sys
+          apk_path, badging_path, commit_sha, out_json, out_env = sys.argv[1:6]
+          with open(badging_path, "r", encoding="utf-8", errors="replace") as f:
+              badging = f.read()
+          m_vc = re.search(r"versionCode='(\d+)'", badging)
+          m_vn = re.search(r"versionName='([^']+)'", badging)
+          if not m_vc or not m_vn:
+              sys.stderr.write("Error: Failed to parse versionCode/versionName from APK badging\n")
+              sys.exit(1)
+          vc = int(m_vc.group(1))
+          vn = m_vn.group(1)
+          base = re.sub(r"[^A-Za-z0-9._-]+", "", vn.split()[0]) or str(vc)
+          tag = f"v{base}"
+          h = hashlib.sha256()
+          with open(apk_path, "rb") as f:
+              for chunk in iter(lambda: f.read(65536), b""):
+                  h.update(chunk)
+          sha = h.hexdigest()
+          size = os.path.getsize(apk_path)
+          ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          data = {
+              "versionCode": vc,
+              "versionName": vn,
+              "tagName": tag,
+              "apkName": "BOINC-Matriarch-release.apk",
+              "sha256": sha,
+              "sizeBytes": size,
+              "publishedAt": ts,
+              "commit": commit_sha,
+          }
+          with open(out_json, "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2)
+              f.write("\n")
+          with open(out_env, "w", encoding="utf-8") as f:
+              f.write(f"VERSION_CODE={shlex.quote(str(vc))}\n")
+              f.write(f"VERSION_NAME={shlex.quote(vn)}\n")
+              f.write(f"RELEASE_TAG={shlex.quote(tag)}\n")
+              f.write(f"APK_SHA256={shlex.quote(sha)}\n")
+          PY
+          source /tmp/release-env.sh
+          rm -f /tmp/apk-badging.txt /tmp/release-env.sh
+          cat /tmp/apk-out/update-metadata.json
+
+          COMMIT_SHA="${GITHUB_SHA:-unknown}"
+          NOTES=$(printf 'Automated signed release build of BOINC Matriarch.\n\n- **Version:** %s (code `%s`)\n- **Commit:** `%s`\n- **SHA-256:** `%s`\n\nUpdate directly inside **BOINC Matriarch -> Settings -> App Updates -> Check for updates**, or download `BOINC-Matriarch-release.apk` below.' "$VERSION_NAME" "$VERSION_CODE" "${COMMIT_SHA:0:10}" "$APK_SHA256")
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Updating existing GitHub Release $RELEASE_TAG..."
+            gh release upload "$RELEASE_TAG" "$APK_PATH" /tmp/apk-out/update-metadata.json --clobber
+            gh release edit "$RELEASE_TAG" --title "BOINC Matriarch ${VERSION_NAME}" --notes "$NOTES" --latest
+          else
+            echo "Creating new GitHub Release $RELEASE_TAG..."
+            gh release create "$RELEASE_TAG" "$APK_PATH" /tmp/apk-out/update-metadata.json \
+              --target "$GITHUB_SHA" \
+              --title "BOINC Matriarch ${VERSION_NAME}" \
+              --notes "$NOTES" \
+              --latest
+          fi
 
       - name: Upload Test Results
         if: always()
@@ -126,8 +200,8 @@ jobs:
           name: unit-test-results
           path: build_src/app/build/test-results/testDebugUnitTest/
 
-      - name: Upload BOINC FemHealth APK
+      - name: Upload BOINC Matriarch APK
         uses: actions/upload-artifact@v6
         with:
-          name: BOINC-FemHealth-8.2.15-APK
+          name: BOINC-Matriarch-8.2.15-APK
           path: /tmp/apk-out/*.apk
